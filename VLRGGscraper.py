@@ -2,15 +2,14 @@ import sys
 import re
 import csv
 import time
-import os
 from datetime import datetime
 from pathlib import Path
 
 try:
-    import cloudscraper
+    from curl_cffi import requests as c_requests
     from bs4 import BeautifulSoup
 except ImportError:
-    print("Missing dependencies! Please run: pip install cloudscraper beautifulsoup4 openpyxl")
+    print("Missing dependencies! Please run: pip install curl_cffi beautifulsoup4 openpyxl")
     sys.exit(1)
 
 try:
@@ -32,173 +31,191 @@ def get_match_id(url):
     return m.group(1) if m else "unknown"
 
 
-def parse_with_bs4(tr, team_name):
-    cols = tr.find_all("td")
-    if not cols or len(cols) < 10:
+def get_cell_val(row, data_col):
+    """Helper to find the value inside specific data-col cells."""
+    cell = row.find("div", attrs={"data-col": data_col})
+    if cell:
+        # Prioritize the 'both' side (All Maps)
+        val_span = cell.find("span", class_="mod-both")
+        if val_span:
+            return val_span.get_text(strip=True)
+        return cell.get_text(strip=True)
+    return "0"
+
+
+def parse_div_row(row, team_name):
+    """Parses a row structured with ovw-cell divs."""
+    # 1. Player Name
+    player_name_div = row.find("div", class_="ovw-player-name")
+    if not player_name_div:
         return None
+    player_name = player_name_div.get_text(strip=True)
 
-    # Extract Player Name
-    player_div = cols[0].find("div", class_="text-of")
-    player_name = player_div.get_text(strip=True) if player_div else "Unknown"
+    # 2. Agents
+    agent_imgs = row.find_all("img")
+    agents = ", ".join([img.get("title", img.get("alt", "")) for img in agent_imgs if img.get("title")])
 
-    # Extract Agents
-    agent_imgs = cols[1].find_all("img")
-    agents = ", ".join([img.get("title", img.get("alt", "")) for img in agent_imgs])
+    # 3. KDA (Special handling because they are grouped)
+    kda_cell = row.find("span", class_="mod-kda")
+    kills, deaths, assists = "0", "0", "0"
+    if kda_cell:
+        k_span = kda_cell.find("span", attrs={"data-col": "kills"})
+        d_span = kda_cell.find("span", attrs={"data-col": "deaths"})
+        a_span = kda_cell.find("span", attrs={"data-col": "assists"})
 
-    def get_text_bs4(col):
-        main_val = col.find("span", class_="mod-both")
-        if main_val:
-            return main_val.get_text(strip=True)
-        return col.get_text(strip=True)
+        if k_span: kills = k_span.find("span", class_="mod-both").get_text(strip=True) if k_span.find("span",
+                                                                                                      class_="mod-both") else "0"
+        if d_span: deaths = d_span.find("span", class_="mod-both").get_text(strip=True) if d_span.find("span",
+                                                                                                       class_="mod-both") else "0"
+        if a_span: assists = a_span.find("span", class_="mod-both").get_text(strip=True) if a_span.find("span",
+                                                                                                        class_="mod-both") else "0"
 
     try:
         return {
             "player": player_name,
             "team": team_name,
             "agents": agents,
-            "rating": get_text_bs4(cols[2]),
-            "acs": get_text_bs4(cols[3]),
-            "kills": get_text_bs4(cols[4]).replace("/", "").strip(),
-            "deaths": get_text_bs4(cols[5]).replace("/", "").strip(),
-            "assists": get_text_bs4(cols[6]).replace("/", "").strip(),
-            "kd_diff": get_text_bs4(cols[7]),
-            "kast": get_text_bs4(cols[8]).replace("%", ""),
-            "adr": get_text_bs4(cols[9]),
-            "hs_pct": get_text_bs4(cols[10]).replace("%", ""),
-            "fk": get_text_bs4(cols[11]),
-            "fd": get_text_bs4(cols[12])
+            "rating": get_cell_val(row, "rating2"),
+            "acs": get_cell_val(row, "acs"),
+            "kills": kills,
+            "deaths": deaths,
+            "assists": assists,
+            "kd_diff": get_cell_val(row, "kd-diff"),
+            "kast": get_cell_val(row, "kast").replace("%", ""),
+            "adr": get_cell_val(row, "adr"),
+            "hs_pct": get_cell_val(row, "hsp").replace("%", ""),
+            "fk": get_cell_val(row, "fb"),
+            "fd": get_cell_val(row, "fd")
         }
     except Exception:
         return None
 
 
-def scrape_match_page(scraper, url):
-    """Downloads a match page and parses all teams found."""
+def scrape_match_page(url):
     try:
-        resp = scraper.get(url, timeout=20)
+        # Force Overview/All Maps
+        target_url = url.split('?')[0] + "?game=all"
+        resp = c_requests.get(target_url, impersonate="chrome", timeout=20)
+        if resp.status_code != 200: return []
+
         soup = BeautifulSoup(resp.text, "html.parser")
 
+        # Meta info
         event_el = soup.find("a", class_="match-header-event")
-        event = event_el.get_text(strip=True) if event_el else ""
+        event = re.sub(r'\s+', ' ', event_el.get_text(strip=True)) if event_el else ""
 
-        # Extract Team Names from the match header
-        team_divs = soup.find_all("div", class_="wf-title-med")
-        t1 = team_divs[0].get_text(strip=True) if len(team_divs) > 0 else "Team 1"
-        t2 = team_divs[1].get_text(strip=True) if len(team_divs) > 1 else "Team 2"
+        # Identify Team Names (from the top header)
+        team_divs = soup.find_all("div", class_="team-name")
+        team_names = [t.get_text(strip=True) for t in team_divs]
+        # De-duplicate names (VLR repeats them in round history)
+        final_team_names = []
+        for tn in team_names:
+            if tn not in final_team_names: final_team_names.append(tn)
+
+        # Target the 'all' game container
+        container = soup.find("div", attrs={"data-game-id": "all"})
+        if not container:
+            container = soup.find("div", class_="vm-stats-game")
+
+        if not container: return []
 
         data_rows = []
-        game_containers = soup.find_all("div", class_="vm-stats-game")
+        # Find all 'ovw-table' inside the container
+        tables = container.find_all("div", class_="ovw-table")
 
-        for game in game_containers:
-            map_name_div = game.find("div", class_="map")
-            map_name = map_name_div.get_text(strip=True) if map_name_div else "Summary"
-            map_name = re.sub(r'^\d+', '', map_name).strip()
+        for i, table in enumerate(tables):
+            # The HTML has one table per team
+            current_team = final_team_names[i] if i < len(final_team_names) else "Team"
 
-            tables = game.find_all("table", class_="wf-table-inset")
-            for i, table in enumerate(tables):
-                # Identify which team this table belongs to
-                current_team_name = t1 if i == 0 else t2
+            rows = table.find_all("div", class_="ovw-row")
+            for row in rows:
+                # Skip header row
+                if "mod-head" in row.get("class", []):
+                    continue
 
-                rows = table.find("tbody").find_all("tr") if table.find("tbody") else []
-                for tr in rows:
-                    stats = parse_with_bs4(tr, current_team_name)
-                    if stats:
-                        stats.update({
-                            "match_id": get_match_id(url),
-                            "event": event,
-                            "map_name": map_name,
-                            "match_url": url
-                        })
-                        data_rows.append(stats)
+                stats = parse_div_row(row, current_team)
+                if stats:
+                    stats.update({
+                        "match_id": get_match_id(url),
+                        "event": event,
+                        "map_name": "Overview",
+                        "match_url": url
+                    })
+                    data_rows.append(stats)
+
         return data_rows
     except Exception as e:
-        print(f"   [!] Failed to parse match {url}: {e}")
+        print(f"      [!] Error: {e}")
         return []
 
 
 def main():
-    print("=== VLR.GG UNIVERSAL BATCH SCRAPER ===")
+    print("=== VLR.GG DIV-STRUCTURE SCRAPER ===")
+    stats_url = input("\n1. Paste URL: ").strip()
 
-    # 1. Prompt for URL
-    stats_url = input("\n1. Paste VLR Stats/Results URL: ").strip()
-
-    # 2. Setup Automatic Directory (Documents/VLR_Scraped_Stats)
-    # Path.home() works on any computer (Windows, Mac, Linux)
     final_dir = Path.home() / "Documents" / "VLR_Scraped_Stats"
+    final_dir.mkdir(parents=True, exist_ok=True)
 
-    try:
-        final_dir.mkdir(parents=True, exist_ok=True)
-        print(f"\n2. Files will be saved to: {final_dir}")
-    except Exception as e:
-        print(f"   [!] Could not create directory, saving to current folder instead. Error: {e}")
-        final_dir = Path(".")
+    match_links = []
 
-    scraper = cloudscraper.create_scraper()
-
-    # --- STEP 1: Find all Match Links ---
-    print(f"\n[Phase 1] Scanning page for match links...")
-    try:
-        list_resp = scraper.get(stats_url)
-        list_soup = BeautifulSoup(list_resp.text, "html.parser")
-        match_links = []
-        for a in list_soup.find_all("a", href=True):
-            href = a['href']
-            # Match URLs contain digits and 'vs'
-            if re.search(r"^/\d+/", href) and "vs" in href:
-                full_link = "https://www.vlr.gg" + href
-                if full_link not in match_links:
-                    match_links.append(full_link)
-    except Exception as e:
-        print(f"Error getting match list: {e}")
-        return
+    # 1. Collect Match Links
+    if "/vs/" in stats_url:
+        match_links.append(stats_url)
+    else:
+        print("[Phase 1] Scanning for match links...")
+        try:
+            resp = c_requests.get(stats_url, impersonate="chrome")
+            soup = BeautifulSoup(resp.text, "html.parser")
+            for a in soup.find_all("a", href=True):
+                href = a['href']
+                if re.search(r"^/\d+/", href):  # Validates start with ID
+                    full = "https://www.vlr.gg" + href
+                    if full not in match_links and "/player/" not in href and "/team/" not in href:
+                        match_links.append(full)
+        except Exception as e:
+            print(f"Error: {e}")
+            return
 
     if not match_links:
-        print("No match links found.")
+        print("[!] No matches found.")
         return
 
-    print(f"Found {len(match_links)} matches. Starting scrape...")
+    print(f"Found {len(match_links)} matches. Starting extraction...")
 
-    # --- STEP 2: Scrape each match ---
-    all_final_data = []
-    for i, m_url in enumerate(match_links, 1):
-        print(f"[{i}/{len(match_links)}] Parsing: {m_url}")
-        match_stats = scrape_match_page(scraper, m_url)
-        all_final_data.extend(match_stats)
-        time.sleep(1.5)  # Slight delay to be polite to servers
+    # 2. Extract Data
+    all_data = []
+    for i, link in enumerate(match_links, 1):
+        print(f"[{i}/{len(match_links)}] Scraping: {link}")
+        res = scrape_match_page(link)
+        if res:
+            all_data.extend(res)
+            print(f"      -> Success: {len(res)} players found.")
+        time.sleep(1)
 
-    # --- STEP 3: Save results ---
-    if not all_final_data:
-        print(f"\n[!] No data was extracted. Check the URL or your connection.")
+    if not all_data:
+        print("\n[!] No data extracted. Layout might be different.")
         return
 
-    # Create a unique filename based on current time
+    # 3. Save
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = f"VLR_Full_Export_{timestamp}.xlsx"
-    xlsx_path = final_dir / filename
+    path = final_dir / f"VLR_Export_{timestamp}"
 
     if HAS_EXCEL:
+        path = path.with_suffix(".xlsx")
         wb = openpyxl.Workbook()
         ws = wb.active
-        ws.title = "VLR Stats"
         ws.append(CSV_COLUMNS)
-        for row in all_final_data:
-            ws.append([row.get(col, "") for col in CSV_COLUMNS])
-
-        try:
-            wb.save(xlsx_path)
-            print(f"\n>> SUCCESS! File saved at: {xlsx_path}")
-        except PermissionError:
-            print(f"\n[!] Error: Could not save file. Please make sure {filename} is not open in Excel.")
+        for d in all_data:
+            ws.append([d.get(c, "") for c in CSV_COLUMNS])
+        wb.save(path)
     else:
-        # Fallback to CSV if openpyxl is missing
-        csv_path = xlsx_path.with_suffix('.csv')
-        with open(csv_path, 'w', newline='', encoding='utf-8') as f:
+        path = path.with_suffix(".csv")
+        with open(path, 'w', newline='', encoding='utf-8') as f:
             writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
             writer.writeheader()
-            writer.writerows(all_final_data)
-        print(f"\n>> Excel module missing. Saved as CSV instead: {csv_path}")
+            writer.writerows(all_data)
 
-    print(f"Successfully scraped {len(all_final_data)} total player-map rows.")
+    print(f"\n>> DONE! Saved {len(all_data)} rows to:\n{path}")
     input("\nPress Enter to close...")
 
 
