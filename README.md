@@ -1,4 +1,4 @@
-# VLR.GG Stats Scraper
+# VLR.GG Match Scraper
 
 A Python scraper that pulls player match statistics from [vlr.gg](https://www.vlr.gg), the leading stats/news site for competitive VALORANT, and exports them to a clean `.xlsx` (or `.csv`) file.
 
